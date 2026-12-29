@@ -14,6 +14,7 @@ by `mcp-tax run` (and shown by `list` / `audit`).
 
 import json
 import os
+import tempfile
 
 STATE_DIR_ENV = "MCP_TAX_STATE_DIR"
 CLAUDE_JSON_ENV = "MCP_TAX_CLAUDE_JSON"
@@ -86,7 +87,7 @@ def load_servers(claude_json=None, project_json=None, cwd=None):
 
     try:
         with open(claude_json or claude_json_path(),
-                   encoding="utf-8") as f:
+                   encoding="utf-8-sig") as f:
             claude_data = json.load(f)
     except (OSError, ValueError):
         claude_data = None
@@ -98,7 +99,7 @@ def load_servers(claude_json=None, project_json=None, cwd=None):
 
     try:
         with open(project_json or project_json_path(),
-                   encoding="utf-8") as f:
+                   encoding="utf-8-sig") as f:
             project_data = json.load(f)
     except (OSError, ValueError):
         project_data = None
@@ -114,7 +115,7 @@ def load_disabled(path=None):
     """Return the set of disabled server names (empty set if none)."""
     path = path or disabled_path()
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return set()
@@ -127,9 +128,18 @@ def load_disabled(path=None):
 def save_disabled(names, path=None):
     """Persist the disabled set (sorted for stable diffs)."""
     path = path or disabled_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"disabled": sorted(set(names))}, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
+    atomic_write_json(path, {"disabled": sorted(set(names))})
+
+
+def atomic_write_json(path, data):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".mcp-tax-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
