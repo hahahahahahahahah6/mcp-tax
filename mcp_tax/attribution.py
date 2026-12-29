@@ -68,7 +68,7 @@ def _parse_ts(ts):
 
 
 def _iter_records(path):
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig", errors="replace") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -149,13 +149,22 @@ def who_called(server=None, projects=None, days=30, limit=None):
     input (truncated tool input JSON). ``days`` bounds the lookback window
     (None = all history).
     """
+    if days is not None and days < 0:
+        raise ValueError("days must be non-negative")
     root = projects or projects_dir()
     cutoff = time.time() - days * 86400 if days else None
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be non-negative")
     calls = []
     for path in sorted(glob.glob(os.path.join(root, "*", "*.jsonl"))):
         slug = os.path.basename(os.path.dirname(path))
         calls.extend(_calls_in_file(path, slug, cutoff, server))
-    calls.sort(key=lambda c: c["timestamp"] or "", reverse=True)
+    def sort_key(call):
+        try:
+            return (0, -_parse_ts(call["timestamp"]))
+        except (ValueError, TypeError, OverflowError, OSError):
+            return (1, 0)
+    calls.sort(key=sort_key)
     if limit is not None:
         calls = calls[:max(0, limit)]
     return calls
@@ -167,13 +176,14 @@ def _calls_in_file(path, slug, cutoff, server_filter):
     recent_texts = []  # ring buffer of recent text for purpose snippets
     for rec in _records_in(path, cutoff):
         msg = rec.get("message") or {}
-        content = msg.get("content")
+        content = msg.get("content") if isinstance(msg, dict) else None
         if rec.get("type") == "assistant" and isinstance(content, list):
             for block in content:
                 if (isinstance(block, dict)
                         and block.get("type") == "tool_use"
                         and block.get("name") == "Task"):
-                    st = (block.get("input") or {}).get("subagent_type")
+                    task_input = block.get("input")
+                    st = task_input.get("subagent_type") if isinstance(task_input, dict) else None
                     if isinstance(st, str) and st:
                         subagent = st
             for block in content:
@@ -193,7 +203,7 @@ def _calls_in_file(path, slug, cutoff, server_filter):
                 ts = rec.get("timestamp")
                 out.append({
                     "timestamp": ts if isinstance(ts, str) else "",
-                    "project": rec.get("cwd") or _decode_slug(slug),
+                    "project": rec.get("cwd") if isinstance(rec.get("cwd"), str) and rec.get("cwd") else _decode_slug(slug),
                     "agent": agent,
                     "server": srv,
                     "tool": tool,
@@ -217,6 +227,8 @@ def call_stats(projects=None, days=30):
     model had to read back). Returns (total_calls, total_chars, per_server),
     where per_server maps server -> {"calls": n, "chars": n}.
     """
+    if days is not None and days < 0:
+        raise ValueError("days must be non-negative")
     root = projects or projects_dir()
     cutoff = time.time() - days * 86400 if days else None
     by_id = {}      # tool_use id -> server
@@ -225,7 +237,7 @@ def call_stats(projects=None, days=30):
     for path in sorted(glob.glob(os.path.join(root, "*", "*.jsonl"))):
         for rec in _records_in(path, cutoff):
             msg = rec.get("message") or {}
-            content = msg.get("content")
+            content = msg.get("content") if isinstance(msg, dict) else None
             if not isinstance(content, list):
                 continue
             rtype = rec.get("type")
@@ -236,14 +248,16 @@ def call_stats(projects=None, days=30):
                 if rtype == "assistant" and btype == "tool_use":
                     split = _split_mcp_name(block.get("name"))
                     if split and isinstance(block.get("id"), str):
-                        by_id[block["id"]] = split[0]
-                        in_chars[block["id"]] = len(
+                        key = (path, block["id"])
+                        by_id[key] = split[0]
+                        in_chars[key] = len(
                             json.dumps(block.get("input") or {},
                                        ensure_ascii=False, sort_keys=True))
                 elif rtype == "user" and btype == "tool_result":
                     tid = block.get("tool_use_id")
-                    if isinstance(tid, str) and tid in by_id:
-                        out_chars[tid] = out_chars.get(tid, 0) \
+                    if isinstance(tid, str):
+                        key = (path, tid)
+                        out_chars[key] = out_chars.get(key, 0) \
                             + _result_chars(block)
     per_server = {}
     for tid, srv in by_id.items():
