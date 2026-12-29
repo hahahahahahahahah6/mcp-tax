@@ -33,12 +33,7 @@ def build_filtered_config(servers, disabled):
 
 def write_filtered_config(filtered, path=None):
     path = path or config_mod.filtered_config_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(filtered, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
+    config_mod.atomic_write_json(path, filtered)
     return path
 
 
