@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import sys
 
@@ -16,9 +17,20 @@ from . import unified
 WINDOW_TOKENS = 200_000  # Claude Code's default context window
 
 
+def _spec_args(spec):
+    args = spec.get("args")
+    if isinstance(args, list):
+        return [str(arg) for arg in args]
+    if isinstance(args, str):
+        return [args]
+    return [] if args is None else [str(args)]
+
+
 def _spec_cmdline(spec):
-    parts = [spec.get("command") or "?"] + list(spec.get("args") or [])
-    return " ".join(parts)
+    command = spec.get("command")
+    if not isinstance(command, str) or not command:
+        command = spec.get("url") or spec.get("type") or "?"
+    return " ".join([str(command)] + _spec_args(spec))
 
 
 def cmd_list(args):
@@ -27,8 +39,10 @@ def cmd_list(args):
     if args.json:
         out = {
             name: {
-                "command": spec.get("command"),
-                "args": list(spec.get("args") or []),
+                "command": spec.get("command") if isinstance(spec.get("command"), str) else None,
+                "args": _spec_args(spec),
+                "type": spec.get("type"),
+                "url": spec.get("url"),
                 "source": spec.get("_source"),
                 "disabled": name in disabled,
             }
@@ -55,8 +69,12 @@ def _fmt_row(cols, widths):
 
 
 def cmd_audit(args):
-    if args.all:
-        return cmd_audit_all(args)
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        print("error: --timeout must be finite and > 0", file=sys.stderr)
+        return 2
+    if args.days <= 0:
+        print("error: --days must be > 0", file=sys.stderr)
+        return 2
     turns = args.turns
     if turns < 1:
         print("error: --turns must be >= 1", file=sys.stderr)
@@ -66,6 +84,8 @@ def cmd_audit(args):
         print("error: --cache-hit-rate must be in [0, 1]", file=sys.stderr)
         return 2
 
+    if args.all:
+        return cmd_audit_all(args)
     servers = config_mod.load_servers()
     disabled = config_mod.load_disabled()
     if not servers:
@@ -180,6 +200,9 @@ def cmd_audit_all(args):
 
 
 def cmd_who_called(args):
+    if not args.server.strip() or args.days <= 0 or args.limit <= 0:
+        print("error: --server must be non-empty and --days and --limit must be > 0", file=sys.stderr)
+        return 2
     calls = attribution.who_called(server=args.server,
                                    projects=args.projects_dir,
                                    days=args.days, limit=args.limit)
@@ -206,6 +229,9 @@ def cmd_who_called(args):
 
 
 def cmd_gate(args):
+    if args.max_tokens < 0 or (args.max_calls is not None and args.max_calls < 0) or args.days <= 0:
+        print("error: --max-tokens and --max-calls must be non-negative; --days must be > 0", file=sys.stderr)
+        return 2
     report, failures = unified.check_gate(args.max_tokens, args.max_calls,
                                           cwd=os.getcwd(), days=args.days)
     if args.json:
@@ -242,7 +268,11 @@ def _toggle(args, enable):
     else:
         disabled.add(name)
         verb = "disabled"
-    config_mod.save_disabled(disabled)
+    try:
+        config_mod.save_disabled(disabled)
+    except OSError as exc:
+        print("error: could not save disabled servers: %s" % exc, file=sys.stderr)
+        return 1
     print("%s %s (affects `mcp-tax run`)" % (name, verb))
     return 0
 
@@ -250,7 +280,11 @@ def _toggle(args, enable):
 def cmd_run(args):
     servers = config_mod.load_servers()
     disabled = config_mod.load_disabled()
-    path, argv = runner.prepare(servers, disabled, args.claude_args)
+    try:
+        path, argv = runner.prepare(servers, disabled, args.claude_args)
+    except OSError as exc:
+        print("error: could not prepare config: %s" % exc, file=sys.stderr)
+        return 1
     n_off = sum(1 for n in servers if n in disabled)
     print("mcp-tax: %d server(s), %d disabled -> %s"
           % (len(servers), n_off, path))
