@@ -9,6 +9,7 @@ compact JSON encoding of the full tools array. Crude on purpose — see README.
 """
 
 import json
+import math
 import os
 import select
 import shutil
@@ -32,8 +33,11 @@ def estimate_tokens(chars):
 
 
 def _send(proc, obj):
-    proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
-    proc.stdin.flush()
+    try:
+        proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+    except OSError as exc:
+        raise AuditError("failed to send: %s" % exc)
 
 
 def _read_response(proc, want_id, deadline):
@@ -58,7 +62,14 @@ def _read_response(proc, want_id, deadline):
         except OSError:
             return None, wire_bytes
         if not chunk:
-            return None, wire_bytes  # EOF
+            wire_bytes += len(buf.encode("utf-8", errors="replace"))
+            try:
+                msg = json.loads(buf.strip())
+                if isinstance(msg, dict) and msg.get("id") == want_id:
+                    return msg, wire_bytes
+            except ValueError:
+                pass
+            return None, wire_bytes
         buf += chunk.decode("utf-8", errors="replace")
         while "\n" in buf:
             line, buf = buf.split("\n", 1)
@@ -76,23 +87,48 @@ def _read_response(proc, want_id, deadline):
     return None, wire_bytes
 
 
+def _check_response(response, method):
+    error = response.get("error")
+    if error is not None:
+        message = error.get("message", "?") if isinstance(error, dict) else str(error)
+        raise AuditError("%s error: %s" % (method, message))
+    result = response.get("result")
+    if not isinstance(result, dict):
+        raise AuditError("%s returned non-dict result" % method)
+    return result
+
+
 def audit_server(name, spec, timeout=DEFAULT_TIMEOUT):
     """Handshake one server and measure its tools.
 
     Returns {"name", "tool_count", "schema_chars", "est_tokens"}.
     Raises AuditError on any failure; the process is always reaped.
     """
+    if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise AuditError("timeout must be finite and greater than zero")
     command = spec.get("command")
-    args = list(spec.get("args") or [])
-    if not command:
-        raise AuditError("no 'command' in server config")
+    transport = spec.get("type")
+    url = spec.get("url")
+    if transport in ("http", "sse") or (url and not command):
+        raise AuditError("http/sse transport is not audited (stdio only): %s" % (url or transport))
+    if not isinstance(command, str) or not command.strip():
+        raise AuditError("command must be a non-empty string")
+    args = spec.get("args", [])
+    if not isinstance(args, list):
+        raise AuditError("args must be a list of strings")
+    if any(not isinstance(arg, str) for arg in args):
+        raise AuditError("args entries must be strings")
+    cwd = spec.get("cwd")
+    if "cwd" in spec and (not isinstance(cwd, str) or not os.path.isdir(cwd)):
+        raise AuditError("cwd must be an existing directory string")
     if shutil.which(command) is None and not os.path.exists(command):
         raise AuditError("command not found: %s" % command)
 
     env = dict(os.environ)
     extra_env = spec.get("env") or {}
     if isinstance(extra_env, dict):
-        env.update({k: str(v) for k, v in extra_env.items()})
+        env.update({k: str(v) for k, v in extra_env.items()
+                    if isinstance(k, str) and v is not None and isinstance(v, (str, int, float, bool))})
 
     deadline = time.monotonic() + timeout
     try:
@@ -102,6 +138,7 @@ def audit_server(name, spec, timeout=DEFAULT_TIMEOUT):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=env,
+            cwd=cwd,
         )
     except OSError as exc:
         raise AuditError("failed to spawn: %s" % exc)
@@ -118,15 +155,14 @@ def audit_server(name, spec, timeout=DEFAULT_TIMEOUT):
         init_resp, _init_wire = _read_response(proc, 1, deadline)
         if init_resp is None:
             raise AuditError("no initialize response within %ss" % timeout)
-        if init_resp.get("error"):
-            raise AuditError("initialize error: %s"
-                             % (init_resp["error"] or {}).get("message", "?"))
+        _check_response(init_resp, "initialize")
 
         _send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         tools = []
         wire_pages = []  # wire bytes per tools/list page, in request order
         cursor = None
         req_id = 2
+        seen_cursors = set()
         while True:
             params = {} if cursor is None else {"cursor": cursor}
             _send(proc, {"jsonrpc": "2.0", "id": req_id, "method": "tools/list",
@@ -134,17 +170,24 @@ def audit_server(name, spec, timeout=DEFAULT_TIMEOUT):
             list_resp, page_wire = _read_response(proc, req_id, deadline)
             if list_resp is None:
                 raise AuditError("no tools/list response within %ss" % timeout)
-            if list_resp.get("error"):
-                raise AuditError("tools/list error: %s"
-                                 % (list_resp["error"] or {}).get("message", "?"))
+            result = _check_response(list_resp, "tools/list")
             wire_pages.append(page_wire)
-            page = (list_resp.get("result") or {}).get("tools") or []
+            page = result.get("tools", [])
             if not isinstance(page, list):
                 raise AuditError("tools/list returned non-list tools")
+            if any(not isinstance(tool, dict) for tool in page):
+                raise AuditError("tools/list returned non-dict tool entry")
             tools.extend(page)
-            cursor = (list_resp.get("result") or {}).get("nextCursor")
-            if not cursor:
+            cursor = result.get("nextCursor")
+            if cursor is None or cursor == "":
                 break
+            if not isinstance(cursor, str):
+                raise AuditError("tools/list returned non-string nextCursor")
+            if cursor in seen_cursors:
+                raise AuditError("tools/list returned repeated cursor")
+            seen_cursors.add(cursor)
+            if len(wire_pages) >= 100:
+                raise AuditError("tools/list exceeded 100 pages")
             req_id += 1
 
         schema = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
@@ -166,3 +209,5 @@ def audit_server(name, spec, timeout=DEFAULT_TIMEOUT):
         except OSError:
             pass
         proc.wait()
+        proc.stdin.close()
+        proc.stdout.close()
