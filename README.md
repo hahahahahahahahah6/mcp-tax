@@ -281,3 +281,16 @@ against a realistic handshake (including stdout noise and hang/timeout cases).
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+
+### v0.4.0 robustness
+
+Configuration and transcript readers accept UTF-8 BOMs and handle malformed
+text more defensively. Audit validates server specs and protocol responses,
+limits pagination, and reports invalid inputs clearly. Transcript attribution
+handles malformed records and matches results within their session files;
+unified audits deduplicate linked files. State and filtered config writes use
+unique temporary files and atomic replacement.
+
+HTTP/SSE servers are shown by URL or transport type in `list`, but auditing
+supports stdio only. A stdio server's configured `cwd` is used when launching it.
