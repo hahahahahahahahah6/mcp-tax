@@ -35,9 +35,9 @@ def audit_rules(home=None, cwd=None):
     if cwd:
         paths.append(os.path.join(cwd, "CLAUDE.md"))
     count, chars = 0, 0
-    for path in paths:
+    for path in dict.fromkeys(os.path.realpath(p) for p in paths):
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
                 text = f.read()
         except (OSError, ValueError):
             continue
@@ -62,9 +62,9 @@ def audit_memory(home=None):
                                     "MEMORY.md"))
     paths += glob.glob(os.path.join(base, "projects", "*", "MEMORY.md"))
     count, chars = 0, 0
-    for path in sorted(set(paths)):
+    for path in sorted(set(os.path.realpath(p) for p in paths)):
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
                 text = f.read()
         except (OSError, ValueError):
             continue
@@ -78,9 +78,9 @@ def audit_skills(home=None):
     paths = glob.glob(os.path.join(_home(home), ".claude", "skills", "*",
                                    "SKILL.md"))
     count, chars = 0, 0
-    for path in sorted(paths):
+    for path in sorted(set(os.path.realpath(p) for p in paths)):
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
                 text = f.read()
         except (OSError, ValueError):
             continue
@@ -123,6 +123,8 @@ def check_gate(max_tokens, max_calls=None, home=None, cwd=None,
 
     failures is a list of human-readable breach descriptions; empty = pass.
     """
+    if max_tokens < 0 or (max_calls is not None and max_calls < 0):
+        raise ValueError("max_tokens and max_calls must be non-negative")
     report = unified_audit(home=home, cwd=cwd, projects=projects, days=days)
     failures = []
     if report["total_tokens"] > max_tokens:
