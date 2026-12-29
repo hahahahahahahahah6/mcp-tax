@@ -242,7 +242,10 @@ class CliTest(unittest.TestCase):
         try:
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = cli.main(["who-called", "--server", "gh", "--json"])
+                # fixture timestamps are fixed in 2026; widen the window
+                # so this test does not expire 30 days after they were written
+                rc = cli.main(["who-called", "--server", "gh", "--json",
+                               "--days", "36500"])
             data = json.loads(buf.getvalue())
         finally:
             os.environ.clear()
